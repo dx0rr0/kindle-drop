@@ -17,6 +17,18 @@ from tests.test_prerequisites import fake_kindle, write_passing_report
 
 
 class CliTests(unittest.TestCase):
+    def test_piped_output_is_utf8_even_with_a_legacy_codepage(self):
+        env = {k: v for k, v in os.environ.items() if k not in ('PYTHONIOENCODING', 'PYTHONUTF8')}
+        env.update(PYTHONIOENCODING='cp1252', PYTHONUTF8='0')
+        with tempfile.TemporaryDirectory() as data:
+            result = subprocess.run([sys.executable, '-m', 'kindle_drop', '--data', data, 'ping'],
+                                    capture_output=True, env=env, timeout=30)
+            help_ = subprocess.run([sys.executable, '-m', 'kindle_drop', '--help'],
+                                   capture_output=True, env=env, timeout=30)
+        output = (result.stdout + result.stderr).decode('utf-8')
+        self.assertNotIn('codec', output)
+        self.assertIn('Artículos', help_.stdout.decode('utf-8'))
+
     def test_input_spaces_queries_and_windows_glob(self):
         with tempfile.TemporaryDirectory() as temporary:
             file = Path(temporary) / 'A sample book.epub'

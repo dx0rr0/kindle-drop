@@ -249,8 +249,16 @@ def open_web(data, port, lan, no_browser, alias_port=None):
             (data / 'server.json').unlink(missing_ok=True)
 
 
+def utf8_output():
+    """Write UTF-8 so messages with → or í work when Windows pipes output in cp1252."""
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, 'reconfigure') and (stream.encoding or '').lower().replace('-', '') != 'utf8':
+            stream.reconfigure(encoding='utf-8')
+
+
 def main():
-    parser = argparse.ArgumentParser(description='Send URLs and EPUBs to a Kindle running KOReader.')
+    utf8_output()
+    parser =argparse.ArgumentParser(description='Send URLs and EPUBs to a Kindle running KOReader.')
     parser.add_argument('--data', type=Path, default=None, help='State directory (default: KINDLE_DROP_DATA, ./.kindle-drop, or a per-user directory)')
     sub = parser.add_subparsers(dest='command', required=True)
     sub.add_parser('doctor')
