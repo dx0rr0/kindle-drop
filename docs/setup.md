@@ -74,7 +74,7 @@ make open
 
 Initial pairing uses trust on first use: the first command shows a fingerprint, the second explicitly accepts it. Check the reader's IP on a trusted network before accepting. Subsequent connections pin that fingerprint. Never accept a changed fingerprint without understanding whether your IP was reassigned or the SSH host key legitimately changed.
 
-Every authenticated connection checks the firmware and SSH file hashes, live OTA binary state, pending updates, running OTA processes and actual Dropbear command line. Wi-Fi may need re-enabling after USB eject; the Kindle must be awake. Reserve the Kindle's IP through your router if it changes frequently.
+Every authenticated connection checks the firmware and SSH file hashes, live OTA binary state, pending updates, running OTA processes and actual Dropbear command line. Wi-Fi may need re-enabling after USB eject; the Kindle must be awake. If the Kindle's IP changes, the app finds it: when the saved address does not answer, every address of this PC's network is tried on the SSH port, and only the device whose host key matches the paired fingerprint is accepted. Sending then saves the new address (about 2 seconds, once); `kindle ping` reports it. Reserving the Kindle's IP through your router avoids even that.
 
 ## Troubleshooting
 
@@ -85,7 +85,7 @@ Every authenticated connection checks the firmware and SSH file hashes, live OTA
 - **Challenge expired or files changed:** run `make check` and the KUAL diagnostic again, then verify. A previous free-form OTA report cannot substitute for this schema.
 - **OTA unknown:** stop setup and inspect the OTA method. Do not rename system binaries merely to satisfy the checker.
 - **Authentication rejected:** verify the public entry, password bypass off, and restart KOReader SSH. The tool never enables passwordless login as a workaround.
-- **Timeout/refused connection:** check reader IP, port 2222, Wi-Fi and sleep state. USB must be ejected for normal Kindle network operation.
+- **Timeout/refused connection:** check Wi-Fi, sleep state and that KOReader's SSH server runs on port 2222. A Kindle on this PC's network is found at its new IP by itself; one on another network is not. USB must be ejected for normal Kindle network operation.
 - **State busy:** stop `make open` before changing setup. `make send` automatically uses the running server.
 - **Port occupied:** use `make open WEB_PORT=8770`.
 - **Article extraction fails:** use a publicly accessible full article or supply an EPUB. No login/paywall bypass is attempted.

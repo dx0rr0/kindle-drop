@@ -343,6 +343,49 @@ class Tests(unittest.TestCase):
         finally:
             fixture.close()
 
+    def paired_fixture(self, saved_host, saved_fingerprint=None):
+        """A fake Kindle on 127.0.0.1, paired at saved_host (where nothing listens)."""
+        key = paramiko.ECDSAKey.generate()
+        key.write_private_key_file(str(self.app.data / 'kindle_key'))
+        (self.app.data / 'setup.json').write_text('{}')
+        root = Path(self.tmp.name) / 'remote'
+        root.mkdir()
+        fixture = SSHFixture(root, key)
+        self.app.config['kindle'] = {'host': saved_host, 'port': fixture.port, 'inbox': '/mnt/us/documents',
+                                     'authorized_keys': '/mnt/us/koreader/settings/SSH/authorized_keys',
+                                     'fingerprint': saved_fingerprint or fingerprint(fixture.host_key)}
+        self.addCleanup(fixture.close)
+        return fixture, root
+
+    def test_send_finds_a_kindle_whose_address_changed(self):
+        b = self.app.add_epub(sample_epub())
+        _, root = self.paired_fixture('127.0.0.2')  # the router gave the Kindle another address
+        with patch('kindle_drop.app.validate_kindle', lambda x: dict(x)), patch.object(self.app, 'check_runtime'), \
+                patch('kindle_drop.locate.candidates', lambda skip=(): [h for h in ('127.0.0.2', '127.0.0.1') if h not in skip]):
+            result = self.app.send(b['id'])
+        self.assertIn("address changed from 127.0.0.2 to 127.0.0.1", result['message'])
+        self.assertEqual((root / 'mnt/us/documents/Artículos' / b['filename']).read_bytes(), sample_epub())
+        saved = json.loads((self.app.data / 'config.json').read_text(encoding='utf-8'))['kindle']
+        self.assertEqual(saved['host'], '127.0.0.1')
+        self.assertNotIn('moved_from', saved)
+
+    def test_a_device_with_another_host_key_is_never_taken_for_the_kindle(self):
+        self.paired_fixture('127.0.0.2', 'SHA256:' + 'A' * 43)  # 127.0.0.1 answers SSH with another key
+        with patch('kindle_drop.app.validate_kindle', lambda x: dict(x)), patch.object(self.app, 'check_runtime'), \
+                patch('kindle_drop.locate.candidates', lambda skip=(): ['127.0.0.1']):
+            with self.assertRaises(OSError):  # the original error: nothing answers at the saved address
+                self.app.connect()
+        self.assertEqual(self.app.config['kindle']['host'], '127.0.0.2')
+
+    def test_failed_kindle_checks_do_not_start_a_search(self):
+        self.paired_fixture('127.0.0.1')
+        with patch('kindle_drop.app.validate_kindle', lambda x: dict(x)), \
+                patch.object(self.app, 'check_runtime', side_effect=FileNotFoundError('KOReader missing')), \
+                patch('kindle_drop.locate.locate') as locate:
+            with self.assertRaises(FileNotFoundError):
+                self.app.connect()
+        locate.assert_not_called()
+
     def test_remote_hash_falls_back_to_reading_the_file(self):
         class Client:
             def exec_command(self, *args, **kwargs):

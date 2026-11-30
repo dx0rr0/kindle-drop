@@ -60,3 +60,31 @@ class PingTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class LocateTests(unittest.TestCase):
+    def test_the_search_covers_this_pcs_network_but_not_itself(self):
+        from kindle_drop.locate import candidates, neighbours
+        hosts = neighbours('192.168.1.101')
+        self.assertEqual(len(hosts), 253)
+        self.assertNotIn('192.168.1.101', hosts)
+        self.assertEqual((hosts[0], hosts[-1]), ('192.168.1.1', '192.168.1.254'))
+        with patch('kindle_drop.app.local_ips', return_value=['192.168.1.101', '10.0.0.5']):
+            found = candidates(skip=['192.168.1.32'])
+        self.assertEqual(len(found), 252 + 253)
+        self.assertNotIn('192.168.1.32', found)
+
+    def test_without_a_saved_fingerprint_nothing_is_searched(self):
+        from kindle_drop.locate import locate
+        with patch('kindle_drop.locate.candidates') as candidates:
+            self.assertIsNone(locate('', 2222))
+        candidates.assert_not_called()
+
+    def test_ping_reports_where_a_moved_kindle_is(self):
+        with patch('kindle_drop.reach.socket.create_connection', side_effect=TimeoutError()), \
+                patch('kindle_drop.locate.locate', return_value='192.168.1.32') as locate:
+            ready, message = reach.ping({'host': '10.50.141.34', 'port': 2222, 'fingerprint': 'SHA256:' + 'A' * 43})
+        self.assertTrue(ready)
+        self.assertIn('ready at 192.168.1.32:2222', message)
+        self.assertIn('changed from 10.50.141.34', message)
+        self.assertEqual(locate.call_args.kwargs['skip'], ['10.50.141.34'])

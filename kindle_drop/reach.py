@@ -1,4 +1,8 @@
-"""Read-only reachability check for the paired Kindle: no key use, no state changes."""
+"""Read-only reachability check for the paired Kindle: no key use, no state changes.
+
+When the saved address does not answer, the Kindle is searched for on this PC's networks by
+its SSH host key (see locate.py) and its new address is reported.
+"""
 from __future__ import annotations
 
 import os
@@ -28,10 +32,16 @@ def ping(config, timeout=3.0):
         with socket.create_connection((host, port), timeout=timeout) as sock:
             sock.settimeout(timeout)
             banner = sock.recv(256).split(b'\r\n')[0].decode('ascii', 'replace')
-    except ConnectionRefusedError:
-        return False, (f'The Kindle at {host} answered, but nothing listens on port {port}. '
-                       'Start KOReader → Tools → Network → SSH server.')
-    except OSError:
+    except OSError as error:
+        # The router may have given the Kindle another address (and this one to another device).
+        from .locate import locate
+        moved = locate(cfg.get('fingerprint'), port, skip=[host])
+        if moved:
+            return True, (f'Kindle SSH server ready at {moved}:{port}: its address changed from {host}. '
+                          'The next send updates the pairing.')
+        if isinstance(error, ConnectionRefusedError):
+            return False, (f'The Kindle at {host} answered, but nothing listens on port {port}. '
+                           'Start KOReader → Tools → Network → SSH server.')
         if icmp_ping(host):
             return False, (f'The Kindle at {host} is awake on Wi-Fi, but its SSH server on port {port} is not reachable. '
                            'Start KOReader → Tools → Network → SSH server.')

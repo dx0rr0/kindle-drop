@@ -240,12 +240,16 @@ def fingerprint(key):
     return 'SHA256:' + base64.b64encode(hashlib.sha256(key.asbytes()).digest()).decode().rstrip('=')
 
 
+class HostKeyChanged(ValueError):
+    """The device at the paired address is not the paired Kindle (or its key changed)."""
+
+
 def pinned_key(expected):
     """Host key policy accepting only the fingerprint verified during pairing."""
     class PinnedKey(ssh().MissingHostKeyPolicy):
         def missing_host_key(self, client, hostname, key):
             if not expected or not secrets.compare_digest(fingerprint(key), expected):
-                raise ValueError('The SSH host fingerprint changed. Verify the device before reconnecting.')
+                raise HostKeyChanged('The SSH host fingerprint changed. Verify the device before reconnecting.')
     return PinnedKey()
 
 
@@ -451,10 +455,38 @@ class App:
         return cfg
 
     def connect(self):
+        """A connected, checked client and its pairing. When the saved address does not answer,
+        or another device holds it, the Kindle is searched for on this PC's networks by its
+        host key, and the pairing moves to the address where it is found."""
         with self.lock:
             cfg = validate_kindle(dict(self.config['kindle']))
         if not cfg['fingerprint']:
             raise ValueError('First configure and verify the Kindle SSH host fingerprint.')
+        try:
+            client = self._open(cfg)
+        except (OSError, HostKeyChanged) as error:  # nothing answers there, or another device does
+            from .locate import locate
+            host = locate(cfg['fingerprint'], cfg['port'], skip=[cfg['host']])
+            if host is None:
+                raise error
+            client = self._open(dict(cfg, host=host))
+            with self.lock:
+                if self.config['kindle'].get('host') == cfg['host']:  # not re-paired meanwhile
+                    self.config['kindle'] = dict(self.config['kindle'], host=host)
+                    atomic_json(self.data / 'config.json', self.config)
+            cfg = dict(cfg, host=host, moved_from=cfg['host'])
+        try:
+            # The send reuses this SFTP session: opening another costs up to ~0.1 s on a Kindle.
+            client.checked_sftp = client.open_sftp()
+            client.checked_sftp.get_channel().settimeout(15)
+            self.check_runtime(client, client.checked_sftp)
+            return client, cfg
+        except Exception:
+            client.close()
+            raise
+
+    def _open(self, cfg):
+        """An SSH client logged in to the paired Kindle at cfg's address."""
         client = ssh().SSHClient()
         client.set_missing_host_key_policy(pinned_key(cfg['fingerprint']))
         args = {'hostname': cfg['host'], 'port': cfg['port'], 'username': 'root', 'timeout': 8,
@@ -463,11 +495,7 @@ class App:
         try:
             client.connect(**args)
             client.get_transport().set_keepalive(15)
-            # The send reuses this SFTP session: opening another costs up to ~0.1 s on a Kindle.
-            client.checked_sftp = client.open_sftp()
-            client.checked_sftp.get_channel().settimeout(15)
-            self.check_runtime(client, client.checked_sftp)
-            return client, cfg
+            return client
         except Exception:
             client.close()
             raise
@@ -625,7 +653,8 @@ class App:
                 b.update(status='Sent', sent_at=now(), remote_path=remote, shelf='book' if as_book else 'article')
                 self.save_books()
             guidance = 'Auto refresh requested. With the companion loaded and enabled, the visible destination folder refreshes within about five seconds.' if refresh_requested else 'In KOReader, leave and re-enter the destination folder, or restart KOReader to reload the list.'
-            return {'remote_path': remote, 'refresh_requested': refresh_requested, 'refresh_warning': refresh_warning, 'message': f'EPUB verified on the Kindle: {remote}. {refresh_warning or guidance} Search by title if needed.'}
+            moved = f"The Kindle's address changed from {cfg['moved_from']} to {cfg['host']}; the pairing now uses it. " if cfg.get('moved_from') else ''
+            return {'remote_path': remote, 'refresh_requested': refresh_requested, 'refresh_warning': refresh_warning, 'message': f'{moved}EPUB verified on the Kindle: {remote}. {refresh_warning or guidance} Search by title if needed.'}
         finally:
             client.close()
 
