@@ -1,4 +1,4 @@
-"""Render web-page graphics (scripted charts, CSS charts) to images with a local headless browser.
+"""Render web-page graphics (scripted charts, CSS charts, SVG images) to images with a local headless browser.
 
 Documents are loaded as data: URLs (an opaque origin that cannot open local files) with
 networking disabled: a Content-Security-Policy that only allows inline content and data: URIs,
@@ -292,12 +292,13 @@ RECTS = r"""JSON.stringify(%s.map(selector => {
 }))"""
 
 
-def render(documents, executable=None):
+def render(documents, executable=None, transparent=False):
     """Render [(markup, selectors)]: for each document, a (PNG bytes, caption) per selector,
     False for an element the page does not display, or None when it could not be rendered.
 
     A selector of None captures the whole document; otherwise the first element it matches.
     All documents load at once, each in its own window, and each step runs on all of them together.
+    transparent: where the document draws no background, the PNG is transparent, not white.
     """
     executables = [executable] if executable else find_browsers()
     if not executables or not documents:
@@ -305,6 +306,9 @@ def render(documents, executable=None):
     with start(executables) as browser:
         sessions = browser.open(['data:text/html;charset=utf-8;base64,' + base64.b64encode(offline_document(markup).encode()).decode()
                                  for markup, _ in documents])
+        if transparent:
+            browser.calls([('Emulation.setDefaultBackgroundColorOverride', session, {'color': {'r': 0, 'g': 0, 'b': 0, 'a': 0}})
+                           for session in sessions])
         loaded = browser.wait_loaded(sessions)
         wanted = {session: selectors for session, (_, selectors) in zip(sessions, documents)}
         captions = dict(zip(loaded, browser.evaluate([(session, CAPTIONS % json.dumps(wanted[session])) for session in loaded])))

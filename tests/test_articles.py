@@ -6,14 +6,14 @@ from pathlib import Path, PurePosixPath
 import tempfile
 import unittest
 from unittest.mock import patch
-from urllib.parse import unquote
+from urllib.parse import quote, unquote
 from xml.etree import ElementTree as ET
 import zipfile
 
 from PIL import Image
 from lxml import html
 from kindle_drop.app import App
-from kindle_drop.articles import (build_article, content_tree, download_image, find_graphics, graphic_parts,
+from kindle_drop.articles import (build_article, content_tree, download_image, drawn_svgs, find_graphics, graphic_parts,
                                   image_source, normalize_image)
 from kindle_drop.browser import find_browser
 from kindle_drop.formulas import MATHML
@@ -122,7 +122,7 @@ class ArticleTests(unittest.TestCase):
         self.assertTrue(normalized.startswith(b'\x89PNG'))
         self.assertEqual((extension, size), ('png', (800, 400)))
         with self.assertRaises(ValueError):
-            download_image('data:image/svg+xml;base64,PHN2Zz4=', fake)
+            download_image('data:text/html;base64,PHN2Zz4=', fake)
 
 
 class TitleTests(unittest.TestCase):
@@ -409,3 +409,106 @@ class FormulaTests(unittest.TestCase):
         self.assertIn('<msup><mi>y</mi><mn>2</mn></msup>', markup)
         for unwanted in ('annotation', 'onclick', 'javascript', 'x y^2'):
             self.assertNotIn(unwanted, markup)
+
+
+# One bar of a chart whose scale is cut: the bar is clipped to the right panel. A renderer
+# that skips clip paths draws it across the whole chart.
+CLIPPED_SVG = b"""<?xml version="1.0" encoding="utf-8" standalone="no"?>
+<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd">
+<svg xmlns="http://www.w3.org/2000/svg" width="400pt" height="100pt" viewBox="0 0 400 100">
+<defs><clipPath id="panel"><rect x="200" y="0" width="200" height="100"/></clipPath></defs>
+<rect x="0" y="40" width="400" height="20" style="fill: #000" clip-path="url(#panel)"/></svg>"""
+
+
+def png_bytes(image):
+    output = BytesIO()
+    image.save(output, 'PNG')
+    return output.getvalue()
+
+
+def inked(image, box):
+    """Whether a gray image has dark pixels inside box."""
+    return image.crop(box).getextrema()[0] < 100
+
+
+def figure_page(figure):
+    return ('<html lang="en"><head><title>Results</title></head><body><article><h1>Results</h1>'
+            f'{PROSE}<figure>{figure}<figcaption>Figure 1. Results.</figcaption></figure></article></body></html>').encode()
+
+
+class SvgImageTests(unittest.TestCase):
+    """Figures published as SVG files (charts, diagrams, logos) are embedded, not linked."""
+
+    def test_svg_images_are_embedded_without_a_browser(self):
+        fetch = lambda url, **kwargs: (CLIPPED_SVG, 'image/svg+xml', url)
+        with patch('kindle_drop.browser.find_browsers', return_value=[]):
+            article = build_article(figure_page('<img src="/figures/results.svg?v=2" alt="Results">'),
+                                    'https://example.org/post', fetch)
+        self.assertEqual((article.images, article.warnings), (1, []))
+        self.assertNotIn('[Image:', article.section.html)
+        image = Image.open(BytesIO(next(iter(article.assets.values()))))
+        self.assertEqual(image.mode, 'L')
+        self.assertTrue(inked(image, (image.width // 2, 0, image.width, image.height)))
+
+    def test_embedded_svg_data_uris_are_drawn(self):
+        svg = CLIPPED_SVG.decode()
+        for uri in ('data:image/svg+xml;base64,' + base64.b64encode(CLIPPED_SVG).decode(),
+                    'data:image/svg+xml;charset=utf-8,' + quote(svg)):
+            _, (data, extension, size) = download_image(uri, lambda *a, **k: 1 / 0)
+            self.assertEqual(extension, 'png')
+            self.assertEqual(size, (800, 200))  # two pixels per SVG unit
+
+    def test_non_images_and_unsized_svgs_are_rejected(self):
+        for raw in (b'<html><body>Not found</body></html>', b'<svg xmlns="http://www.w3.org/2000/svg" width="0" height="0"/>'):
+            with self.assertRaises(Exception):
+                normalize_image(raw)
+
+    @unittest.skipUnless(find_browser(), 'no Chromium-based browser is installed')
+    def test_a_browser_draws_svg_clip_paths(self):
+        drawing = drawn_svgs([CLIPPED_SVG, image_bytes()])
+        self.assertEqual(list(drawing), [CLIPPED_SVG])  # raster images are not drawn
+        image = Image.open(BytesIO(drawing[CLIPPED_SVG]))
+        self.assertEqual(image.mode, 'RGBA')
+        alpha = image.getchannel('A')
+        self.assertEqual(alpha.crop((0, 0, image.width * 45 // 100, image.height)).getextrema(), (0, 0))  # clipped away
+        self.assertEqual(alpha.crop((image.width * 55 // 100, image.height // 2 - 4, image.width * 95 // 100, image.height // 2 + 4)).getextrema()[0], 255)
+
+    def test_stacked_layers_become_one_picture(self):
+        # As on mbzuai-oryx.github.io: the data layer comes first and the stylesheet puts it on
+        # top of the frame, whose background is opaque.
+        frame = Image.new('RGB', (400, 200), 'white')
+        frame.paste((0, 0, 0), (10, 0, 20, 200))  # an axis
+        data = Image.new('RGBA', (400, 200), (0, 0, 0, 0))
+        data.paste((0, 0, 0, 255), (300, 80, 380, 120))  # a bar
+        layers = {'https://example.org/f/data.png': png_bytes(data), 'https://example.org/f/frame.png': png_bytes(frame)}
+        fetched = []
+        def fetch(url, **kwargs):
+            fetched.append(url)
+            return layers[url], 'image/png', url
+        figure = ('<div class="layers"><img class="data" src="/f/data.png" width="400" height="200" alt="" aria-hidden="true">'
+                  '<img src="/f/frame.png" width="400" height="200" alt="Bars over their axes"></div>')
+        article = build_article(figure_page(figure), 'https://example.org/post', fetch)
+        self.assertEqual((article.images, article.warnings, sorted(fetched)), (1, [], sorted(layers)))
+        self.assertNotIn('data-kd-layers', article.section.html)
+        image = Image.open(BytesIO(next(iter(article.assets.values()))))
+        self.assertTrue(inked(image, (10, 0, 20, 200)))
+        self.assertTrue(inked(image, (300, 80, 380, 120)))
+        # A failed layer keeps the link to the visible one.
+        article = build_article(figure_page(figure), 'https://example.org/post', lambda *a, **k: 1 / 0)
+        self.assertIn('href="https://example.org/f/frame.png"', article.section.html)
+
+    def test_responsive_variants_keep_the_portrait_one(self):
+        alt = 'Test mazes solved against time, on a log scale from 10 minutes to 55 hours.'
+        fetched = []
+        def fetch(url, **kwargs):
+            fetched.append(url)
+            return image_bytes(), 'image/png', url
+        figure = (f'<div class="wide"><img src="/wide.svg" width="518" height="460" alt="{alt}"></div>'
+                  f'<div class="tall"><img src="/tall.svg" width="355" height="599" alt="{alt}"></div>')
+        article = build_article(figure_page(figure), 'https://example.org/post', fetch)
+        self.assertEqual((fetched, article.images), (['https://example.org/tall.svg'], 1))
+
+    def test_each_failed_image_is_counted(self):
+        figure = '<img src="/a.png" alt="First"><img src="/b.png" alt="Second">'
+        article = build_article(figure_page(figure), 'https://example.org/post', lambda *a, **k: 1 / 0)
+        self.assertEqual(article.warnings, ['2 article images could not be embedded. Their original links are included.'])

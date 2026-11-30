@@ -6,7 +6,7 @@ import base64
 import hashlib
 from io import BytesIO
 import re
-from urllib.parse import quote, urljoin, urlsplit
+from urllib.parse import quote, unquote_to_bytes, urljoin, urlsplit
 
 from lxml import etree, html
 from PIL import Image, ImageDraw, ImageFont, ImageOps
@@ -404,6 +404,32 @@ def render_graphics(graphics, tree, url, fetch):
     return {**hidden, **drawn}
 
 
+MAX_LAYERS = 4
+VARIANT = re.compile(r'dark|light|hidden|mobile|desktop|theme', re.I)  # alternatives, not layers
+
+
+def image_layers(node, url):
+    """The image URLs of a layered picture whose visible layer is node, or None.
+
+    Layers are sibling images, alone in their parent, all of node's declared size, and every
+    one but node is hidden from assistive technology (it repeats the same picture).
+    """
+    stack = [child for child in node.getparent() if isinstance(child.tag, str)]
+    size = (node.get('width'), node.get('height'))
+    if not 2 <= len(stack) <= MAX_LAYERS or not all(size) or node.get('aria-hidden') == 'true' or any(
+            child.tag != 'img' or (child.get('width'), child.get('height')) != size or VARIANT.search(child.get('class', ''))
+            or child is not node and child.get('aria-hidden') != 'true' for child in stack):
+        return None
+    layers = [image_source(child, url) for child in stack]
+    return layers if all(urlsplit(layer).scheme in ('http', 'https') for layer in layers) else None
+
+
+def aspect(node):
+    """Declared height / width of an image, 0 when not declared."""
+    width, height = node.get('width', ''), node.get('height', '')
+    return int(height) / int(width) if width.isdigit() and height.isdigit() and int(width) else 0
+
+
 def unwrapped_figures(tree):
     """A copy whose figures read as paragraphs. Outside an <article>, text extraction drops every
     <figure> with its images and caption, but keeps an image in a paragraph and a caption as text."""
@@ -511,6 +537,11 @@ def content_tree(raw, url):
         for part in holder.iterdescendants('span', 'div', 'p', 'b', 'strong', 'small'):
             if part.getnext() is not None and not part.tail:
                 part.tail = ' '
+    # A picture drawn as stacked layers of one size (a chart's frame, and its data over it)
+    # shows only one layer to assistive technology; that one carries them all.
+    for node in list(body.iter('img')):
+        if (layers := image_layers(node, url)) is not None:
+            node.set('data-kd-layers', ' '.join(layers))
     # Select image URLs while responsive/lazy attributes are still available.
     for node in list(body.iter('img')):
         classes = node.get('class', '')
@@ -522,6 +553,18 @@ def content_tree(raw, url):
             node.drop_tree()
         else:
             node.set('src', image_source(node, url))
+    # Responsive variants of one picture (wide for desktops, tall for phones) share their
+    # description, and the stylesheet shows one. An e-reader page is portrait: keep the tallest.
+    for figure in list(body.iter('figure')):
+        variants = {}
+        for node in figure.iter('img'):
+            if len(alt := ' '.join(node.get('alt', '').split())) >= 40:
+                variants.setdefault(alt, []).append(node)
+        for group in variants.values():
+            keep = max(group, key=aspect)
+            for node in group:
+                if node is not keep:
+                    node.drop_tree()
     # The page's own MathML (KaTeX includes it beside its HTML rendering) stays typeset.
     for node in list(body.iter('math')):
         if node.getparent() is not None:
@@ -552,7 +595,7 @@ def content_tree(raw, url):
             continue
         attributes = {}
         if tag == 'img':
-            attributes = {k: node.get(k) for k in ('src', 'alt') if node.get(k)}
+            attributes = {k: node.get(k) for k in ('src', 'alt', 'data-kd-layers') if node.get(k)}
         elif tag == 'a':
             target = urljoin(url, node.get('href', ''))
             if urlsplit(target).scheme in ('http', 'https'):
@@ -595,34 +638,127 @@ class Article:
 
 
 LOSSLESS = {'PNG', 'GIF', 'BMP', 'TIFF'}
+# An SVG document: optional XML declaration, comments and doctype, then the <svg> element.
+SVG = re.compile(rb'(?:\xef\xbb\xbf)?(?:\s|<\?xml[^>]*>|<!--.*?-->|<!DOCTYPE[^>\[]*(?:\[.*?\])?\s*>)*<svg[\s>/]', re.S | re.I)
+SVG_SCALE = 2  # device pixels per SVG unit, like a high-density screen; capped to the e-reader screen
+EMBEDDED = re.compile(r'data:image/(?:png|jpeg|gif|webp|svg\+xml)(?:;[\w.+-]+=[\w.+-]+)*(;base64)?,', re.I)
 
 
-def normalize_image(raw):
-    """Return (bytes, extension, (width, height)): gray, screen sized, JPEG or PNG."""
+def svg_image(raw):
+    """Draw an SVG (vector figures, charts, logos) as an RGBA image.
+
+    MuPDF draws only what the file holds: it ignores external images and entities.
+    """
+    import pymupdf  # only needed for SVG images
+    try:
+        with pymupdf.open(stream=raw, filetype='svg') as document:
+            page = document[0]
+            width, height = page.rect.width, page.rect.height
+            if not (width >= 0.5 and height >= 0.5):
+                raise ValueError('The SVG image has no size.')
+            scale = min(SVG_SCALE, eink.MAX_SIZE[0] / width, eink.MAX_SIZE[1] / height)
+            pixmap = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), alpha=True)
+    except (RuntimeError, IndexError) as error:  # MuPDF's own errors
+        raise ValueError(f'The SVG image could not be drawn: {error}') from None
+    # MuPDF's samples are premultiplied by alpha.
+    return Image.frombytes('RGBa', (pixmap.width, pixmap.height), pixmap.samples).convert('RGBA')
+
+
+def opened_image(raw):
+    """(image, lossless): a raster image as decoded (lazily), or an SVG drawn."""
     if len(raw) > MAX_IMAGE_BYTES:
         raise ValueError('Image exceeds 8 MB.')
-    with Image.open(BytesIO(raw)) as image:
-        if image.width * image.height > MAX_PIXELS:
-            raise ValueError('Image dimensions are too large.')
-        lossless = image.format in LOSSLESS
-        image.draft('L', (max(eink.MAX_SIZE),) * 2)  # EXIF rotation below may swap the sides
-        image = eink.prepare(ImageOps.exif_transpose(image))
+    if SVG.match(raw[:65536]):
+        return svg_image(raw), True
+    image = Image.open(BytesIO(raw))
+    if image.width * image.height > MAX_PIXELS:
+        image.close()
+        raise ValueError('Image dimensions are too large.')
+    return image, image.format in LOSSLESS
+
+
+def opaque(image):
+    """Whether an RGBA image covers (nearly) all of its area: a background layer."""
+    return image.getchannel('A').histogram()[255] >= 0.98 * image.width * image.height
+
+
+def normalize_image(raw, *layers):
+    """Return (bytes, extension, (width, height)): gray, screen sized, JPEG or PNG.
+
+    layers: more images stacked with the first into one picture (a chart's frame and its data).
+    """
+    if layers:
+        images, lossless = [], True
+        try:
+            for part in (raw, *layers):
+                image, flat = opened_image(part)
+                with image:
+                    images.append(ImageOps.exif_transpose(image).convert('RGBA'))
+                lossless = lossless and flat
+            # The page's stylesheet decides which layer is on top; a layer that covers the
+            # whole picture can only be its background, else it would hide the layers below.
+            images.sort(key=lambda layer: not opaque(layer))
+            image = images[0].copy()
+            for layer in images[1:]:
+                image.alpha_composite(layer if layer.size == image.size else layer.resize(image.size, Image.Resampling.LANCZOS))
+        finally:
+            for layer in images:
+                layer.close()
+        image = eink.prepare(image)
+    else:
+        image, lossless = opened_image(raw)
+        with image:
+            image.draft('L', (max(eink.MAX_SIZE),) * 2)  # EXIF rotation below may swap the sides
+            image = eink.prepare(ImageOps.exif_transpose(image))
     # Screenshots keep crisp text as PNG unless that costs much more than a JPEG.
     return encode_lossless(image) if lossless else (*eink.save(image), image.size)
 
 
+BROWSER_SVG_BYTES = 1024 * 1024  # what a data: URL carries comfortably; MuPDF draws larger SVGs
+SVG_PAGE = ('<style>html, body {{ margin: 0; background: transparent; }} img {{ display: block; max-width: 100%; height: auto; }}</style>'
+            '<img alt="" src="data:image/svg+xml;base64,{}">')
+
+
+def drawn_svgs(raws):
+    """{SVG bytes: PNG} for the SVG images among raws that a local browser drew, transparent.
+
+    A browser draws every SVG feature (clip paths, masks, filters, stylesheets); MuPDF, which
+    draws the others, skips some. As an <img>, an SVG runs no scripts and loads nothing.
+    """
+    svgs = [raw for raw in dict.fromkeys(raws) if len(raw) <= BROWSER_SVG_BYTES and SVG.match(raw[:65536])]
+    if not svgs:
+        return {}
+    from .browser import render
+    try:
+        shots = render([(SVG_PAGE.format(base64.b64encode(raw).decode()), ['img']) for raw in svgs], transparent=True)
+    except Exception:  # no browser starts
+        return {}
+    return {raw: shot[0][0] for raw, shot in zip(svgs, shots) if shot[0]}
+
+
+def image_data(source, fetch):
+    if not source.startswith('data:'):
+        return fetch(source, max_bytes=MAX_IMAGE_BYTES, timeout=12)[0]
+    match = EMBEDDED.match(source)
+    if not match:
+        raise ValueError('Unsupported embedded image.')
+    encoded = source[match.end():]
+    if len(encoded) > MAX_IMAGE_BYTES * 3 + 8:  # percent-encoding at most triples the size
+        raise ValueError('Embedded image exceeds 8 MB.')
+    if match.group(1):
+        return base64.b64decode(re.sub(r'\s+', '', encoded), validate=True)
+    return unquote_to_bytes(encoded)  # SVG is often embedded as percent-encoded text
+
+
+def downloaded(source, fetch):
+    """The bytes of an image, or of each layer for a tuple of sources stacked into one picture."""
+    return tuple(image_data(part, fetch) for part in ((source,) if isinstance(source, str) else source))
+
+
 def download_image(source, fetch):
     """Return (original byte count, normalize_image result)."""
-    if source.startswith('data:'):
-        if not re.match(r'data:image/(png|jpeg|gif|webp);base64,', source, re.I):
-            raise ValueError('Unsupported embedded image.')
-        encoded = source.partition(',')[2]
-        if len(encoded) > MAX_IMAGE_BYTES * 4 // 3 + 8:
-            raise ValueError('Embedded image exceeds 8 MB.')
-        raw = base64.b64decode(encoded, validate=True)
-    else:
-        raw, _, _ = fetch(source, max_bytes=MAX_IMAGE_BYTES, timeout=12)
-    return len(raw), normalize_image(raw)
+    raws = downloaded(source, fetch)
+    return sum(map(len, raws)), normalize_image(*raws)
 
 
 def cover_candidate(size):
@@ -771,24 +907,37 @@ def build_article(raw, url, fetch, article=True):
         else:
             heading.tag = 'h2'
     nodes = list(body.iter('img'))
-    sources = list(dict.fromkeys(n.get('src', '') for n in nodes))
-    placed = [graphics[int(src[len(GRAPHIC):-len('.png')])] for src in sources if src.startswith(GRAPHIC)]
-    sources = [src for src in sources if not src.startswith(GRAPHIC)]
-    warnings, assets, names, total, picture, drawn = [], {}, {}, 0, None, {}
+    # What each image downloads: its source, or the layers stacked into it (a tuple).
+    keys = {node: tuple(node.attrib.pop('data-kd-layers', '').split()) or node.get('src', '') for node in nodes}
+    sources = list(dict.fromkeys(keys.values()))
+    charts = [src for src in sources if isinstance(src, str) and src.startswith(GRAPHIC)]
+    placed = [graphics[int(src[len(GRAPHIC):-len('.png')])] for src in charts]
+    sources = [src for src in sources if src not in charts]
+    warnings, assets, names, total, picture, drawn, failed = [], {}, {}, 0, None, {}, 0
     selected = sources[:MAX_IMAGES]
-    # All downloads start at once on a few workers (each holds at most one original);
-    # results are taken in document order, so the first suitable image is the cover.
+    # All downloads start at once on a few workers; results are taken in document order,
+    # so the first suitable image is the cover.
     with ThreadPoolExecutor(max_workers=IMAGE_WORKERS) as pool:
         # Charts render in a local browser meanwhile; they are never the cover.
         rendering = pool.submit(render_graphics, placed, source_tree, url, fetch) if placed else None
-        futures = [pool.submit(download_image, src, fetch) for src in selected]
+        futures = [pool.submit(downloaded, src, fetch) for src in selected]
+        originals, fetched = {}, 0
         for src, future in zip(selected, futures):
-            if total > MAX_TOTAL_IMAGES:
+            if fetched > MAX_TOTAL_IMAGES:
                 future.cancel()
                 continue
             try:
-                original, (data, extension, size) = future.result()
-                total += max(original, len(data))
+                originals[src] = future.result()
+                fetched += sum(map(len, originals[src]))
+            except Exception:
+                failed += 1
+        # SVG images are drawn together, by one browser.
+        drawings = drawn_svgs([raw for raws in originals.values() for raw in raws])
+        futures = [pool.submit(normalize_image, *(drawings.get(raw, raw) for raw in raws)) for raws in originals.values()]
+        for src, future in zip(originals, futures):
+            try:
+                data, extension, size = future.result()
+                total += max(sum(map(len, originals[src])), len(data))
                 if total > MAX_TOTAL_IMAGES:
                     raise ValueError('The total article image limit is 32 MB.')
                 name = f'images/{hashlib.sha256(data).hexdigest()[:20]}.{extension}'
@@ -796,12 +945,15 @@ def build_article(raw, url, fetch, article=True):
                 if picture is None and cover_candidate(size):
                     picture = data
             except Exception:
-                warnings.append('An article image could not be embedded. Its original link is included.')
+                failed += 1
         if rendering is not None:
             try:
                 drawn = rendering.result()
             except Exception:
                 drawn = {}
+    if failed:
+        warnings.append('An article image could not be embedded. Its original link is included.' if failed == 1 else
+                        f'{failed} article images could not be embedded. Their original links are included.')
     if placed and len(drawn) < len(placed):
         from .browser import find_browser
         warnings.append('Install Microsoft Edge or Google Chrome to include the charts this page draws; their captions are included.'
@@ -832,8 +984,8 @@ def build_article(raw, url, fetch, article=True):
                     etree.SubElement(label, 'a', href=url).text = 'See it on the original page.'
             figure.tail = node.tail
             node.getparent().replace(node, figure)
-        elif src in names:
-            node.set('src', names[src])
+        elif keys[node] in names:
+            node.set('src', names[keys[node]])
         else:
             alt = node.get('alt', 'Article image')
             node.tag = 'a'
@@ -841,7 +993,7 @@ def build_article(raw, url, fetch, article=True):
             if urlsplit(src).scheme in ('http', 'https'):
                 node.set('href', src)
             node.text = '[Image: ' + alt + ']'
-    if len(sources) > MAX_IMAGES or total > MAX_TOTAL_IMAGES:
+    if len(sources) > MAX_IMAGES or max(total, fetched) > MAX_TOTAL_IMAGES:
         warnings.append('Some images exceeded the article image limits; original links are included.')
     for node in list(body.iter('img')):
         if node.getparent() is not None and node.getparent().tag not in ('figure', 'a'):
