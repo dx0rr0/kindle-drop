@@ -68,8 +68,9 @@ Safely eject USB. Connect to a trusted LAN, start KOReader SSH with password byp
 make pair HOST=192.168.1.25
 make pair HOST=192.168.1.25 FINGERPRINT=SHA256:THE_DISPLAYED_FINGERPRINT
 make test
-make send INPUT="path/to/book.epub"
-make open
+uv tool install --python 3.12 -e .   # the kindle command, for every directory
+kindle send "path/to/book.epub"
+kindle open
 ```
 
 Initial pairing uses trust on first use: the first command shows a fingerprint, the second explicitly accepts it. Check the reader's IP on a trusted network before accepting. Subsequent connections pin that fingerprint. Never accept a changed fingerprint without understanding whether your IP was reassigned or the SSH host key legitimately changed.
@@ -86,8 +87,8 @@ Every authenticated connection checks the firmware and SSH file hashes, live OTA
 - **OTA unknown:** stop setup and inspect the OTA method. Do not rename system binaries merely to satisfy the checker.
 - **Authentication rejected:** verify the public entry, password bypass off, and restart KOReader SSH. The tool never enables passwordless login as a workaround.
 - **Timeout/refused connection:** check Wi-Fi, sleep state and that KOReader's SSH server runs on port 2222. A Kindle on this PC's network is found at its new IP by itself; one on another network is not. USB must be ejected for normal Kindle network operation.
-- **State busy:** stop `make open` before changing setup. `make send` automatically uses the running server.
-- **Port occupied:** use `make open WEB_PORT=8770`.
+- **State busy:** stop `kindle open` before changing setup. `kindle send` automatically uses the running server.
+- **Port occupied:** use `kindle open --port 8770`.
 - **Article extraction fails:** use a publicly accessible full article or supply an EPUB. No login/paywall bypass is attempted.
 
 The optional LAN web server needs your operating system's firewall to allow its selected port from your trusted network. Default PC-only mode requires no inbound LAN rule.
