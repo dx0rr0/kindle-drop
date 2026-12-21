@@ -11,6 +11,8 @@ from PIL import Image
 
 from kindle_drop.app import App, epub_metadata
 from kindle_drop.pdf import build_pdf
+from kindle_drop.pdf.extract import span
+from kindle_drop.pdf.model import Line, Rect, Span
 from kindle_drop.pdf.text import Vocabulary, ligature_map, replacements, should_dehyphenate
 
 LEFT, WIDTH, BODY, LEADING = 72, 400, 11, 14
@@ -144,6 +146,42 @@ class PdfReflowTests(unittest.TestCase):
         doc.new_page().draw_rect(pymupdf.Rect(10, 10, 200, 200), fill=(0.5, 0.5, 0.5))
         with self.assertRaisesRegex(ValueError, 'no text layer'):
             html_of(doc.tobytes())
+
+
+def novel_pdf():
+    """Headings printed in layers, accents from a fallback font, notes barely smaller than the text."""
+    doc = pymupdf.open()
+    page = doc.new_page(width=540, height=720)
+    for shift in (0, 0.3, 0.3, 0):
+        page.insert_text((LEFT + shift, 90 + shift), 'Overprinted Title', fontname='hebo', fontsize=20)
+    y = 140
+    for line in [PROSE[:78], PROSE[78:156]] * 4:
+        page.insert_text((LEFT, y), line.strip(), fontname='tiro', fontsize=11)
+        y += LEADING
+    page.insert_text((LEFT, 600), 'The text goes on here and it was cut short by the', fontname='tiro', fontsize=11)
+    for y, number, text in ((640, '1', 'The first note.'), (652, '2', 'The second note.')):
+        page.insert_text((LEFT, y - 4), number, fontname='tiro', fontsize=6)
+        page.insert_text((LEFT + 4, y), text, fontname='tiro', fontsize=10)
+    return doc.tobytes()
+
+
+class NovelTests(unittest.TestCase):
+    def test_overprinted_headings_are_read_once(self):
+        self.assertEqual(re.findall(r'<h1[^>]*>(.*?)</h1>', html_of(novel_pdf())), ['Overprinted Title'])
+
+    def test_numbered_notes_leave_the_text(self):
+        html = html_of(novel_pdf())
+        self.assertEqual(re.findall(r'<p class="note">(.*?)</p>', html),
+                         ['<sup>1</sup>The first note.', '<sup>2</sup>The second note.'])
+
+    def test_digital_is_not_italic(self):
+        raw = {'text': 'x', 'size': 10, 'flags': 0, 'origin': (0, 0), 'bbox': (0, 0, 5, 10)}
+        self.assertFalse(span({**raw, 'font': 'DS-Digital'}).italic)
+        self.assertTrue(span({**raw, 'font': 'Calibri,Italic'}).italic)
+
+    def test_first_word_is_measured_across_fonts(self):
+        line = Line(1, Rect(0, 0, 100, 10), [Span('met', 10, width=18), Span('ó', 10, width=6), Span('dicamente, y', 10, width=60)])
+        self.assertAlmostEqual(line.first_word_width(), 18 + 6 + 50)
 
 
 def picture_pdf():

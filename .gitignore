@@ -19,3 +19,5 @@ config.json
 books.json
 server.json
 kindle-drop-report.txt
+# Copyrighted books used by local regression tests
+tests/data/*.pdf

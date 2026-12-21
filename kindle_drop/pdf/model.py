@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import re
 
 
 @dataclass
@@ -64,12 +65,20 @@ class Line:
         return max(weights, key=weights.get) if weights else round(self.spans[0].size, 1)
 
     def first_word_width(self):
-        """Measured from the span holding the first word, so wide monospace words count."""
+        """Measured from the spans holding the first word, so wide monospace words count.
+
+        A word spans several fonts when one lacks some of its letters, usually the accented ones.
+        """
+        width = 0.0
         for s in self.spans:
-            if s.text.strip():
-                word = s.text.split()[0]
-                return s.width * len(word) / max(1, len(s.text))
-        return 0.0
+            text = s.text if width else s.text.lstrip()
+            if not text:
+                continue
+            word = re.match(r'\S*', text)[0]
+            width += s.width * len(word) / len(s.text)
+            if len(word) < len(text):
+                break
+        return width
 
     @property
     def mono(self):

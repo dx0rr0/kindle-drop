@@ -54,6 +54,7 @@ def inline(parts):
             runs.append([style, text])
     output, pending_space = [], False
     for style, text in runs:
+        text = re.sub(' {2,}', ' ', text)
         lead, core, tail = text[:1] == ' ', text.strip(), text[-1:] == ' '
         if not core:
             pending_space = pending_space or lead

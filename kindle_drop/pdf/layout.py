@@ -75,13 +75,31 @@ def assign_columns(page, body):
         line.column = 2 if line.box.x0 >= middle - slack else 1 if line.box.x1 <= middle + slack else 0
 
 
+def opens_note(line):
+    first = next(s for s in line.spans if s.text.strip())
+    return first.sup and first.text.strip().isdigit()
+
+
+def numbered_note(lines, line, body):
+    """Notes set barely smaller than the body still count when a raised number opens them."""
+    size = line.size
+    if size > 0.95 * body:
+        return False
+    for above in lines[next(i for i, l in enumerate(lines) if l is line):]:  # from the foot up
+        if abs(above.size - size) > 0.3:
+            return False
+        if opens_note(above):
+            return True
+    return False
+
+
 def mark_notes(page, body):
     """Footnotes: a run of small, non-code lines in the lower half of a column, below body text."""
     for column in {line.column for line in page.lines}:
         lines = sorted((l for l in page.lines if l.column == column), key=lambda l: -l.box.y0)
         run = []
         for line in lines:
-            if (line.size >= NOTE_RATIO * body or line.mono or line.region is not None
+            if (line.size >= NOTE_RATIO * body and not numbered_note(lines, line, body) or line.mono or line.region is not None
                     or line.box.y0 < page.height / 2):
                 break
             run.append(line)
@@ -278,7 +296,7 @@ def build_blocks(pages, metrics):
                 continue
             line_kind = kind(item, metrics)
             if line_kind == 'note':
-                if note is not None and joins(note, item, 'text', metrics):
+                if note is not None and not opens_note(item) and joins(note, item, 'text', metrics):
                     note.lines.append(item)
                 else:
                     note = Block('note', [item])

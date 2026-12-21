@@ -12,7 +12,7 @@ MAX_PAGES = 2000
 MIN_PICTURE = 30  # points; smaller images are icons or decorations
 MONO = re.compile(r'mono|courier|typewriter|consol|menlo|inconsolata|code', re.I)
 BOLD = re.compile(r'bold|medi|semibold|demi|black|heavy', re.I)
-ITALIC = re.compile(r'ital|oblique', re.I)
+ITALIC = re.compile(r'(?<!dig)ital|oblique', re.I)  # not "Digital"
 # Images are located separately (get_image_info) so text extraction never decodes them.
 TEXT_FLAGS = pymupdf.TEXT_PRESERVE_WHITESPACE | pymupdf.TEXT_MEDIABOX_CLIP
 
@@ -113,12 +113,34 @@ def merge_fragments(lines):
     return merged
 
 
+def overprinted(blocks):
+    """True when a line is drawn again almost in place, a way to fake bold."""
+    seen = {}
+    for block in blocks:
+        for raw in block.get('lines', ()):
+            text = ''.join(s['text'] for s in raw['spans']).strip()
+            if not text:
+                continue
+            x, y = raw['bbox'][:2]
+            if any(abs(x - a) < 1 and abs(y - b) < 1 for a, b in seen.get(text, ())):
+                return True
+            seen.setdefault(text, []).append((x, y))
+    return False
+
+
+def text_blocks(page):
+    blocks = page.get_text('dict', flags=TEXT_FLAGS)['blocks']
+    if overprinted(blocks):  # COLLECT_STYLES reads each layer once, but is several times slower
+        blocks = page.get_text('dict', flags=TEXT_FLAGS | pymupdf.TEXT_COLLECT_STYLES)['blocks']
+    return blocks
+
+
 def read_page(page):
     number = page.number
     result = Page(number, page.rect.width, page.rect.height)
     result.bullets, result.frames = marks(page)
     result.pictures = pictures(page)
-    for block in page.get_text('dict', flags=TEXT_FLAGS)['blocks']:
+    for block in text_blocks(page):
         for raw in block.get('lines', ()):
             if abs(raw['dir'][1]) > 0.1:
                 continue  # rotated margin text
